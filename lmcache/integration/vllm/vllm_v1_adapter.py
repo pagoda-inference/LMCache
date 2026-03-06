@@ -40,7 +40,10 @@ from lmcache.v1.cache_engine import LMCacheEngine
 from lmcache.v1.compute.blend import LMCBlenderBuilder
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.config_base import validate_and_set_config_value
+from lmcache.v1.keying import TwoLevelKeyBuilder
+from lmcache.v1.lookup import LookupCoordinator, PrefixMatcher
 from lmcache.v1.manager import LMCacheManager
+from lmcache.v1.recompute import SuffixRecomputePlanner
 
 if TYPE_CHECKING:
     # Third Party
@@ -561,9 +564,244 @@ class LMCacheConnectorV1Impl:
         )
         self.current_layer = 0
 
+        # Scheduler-side fastpath state (opt-in, fail-open to legacy lookup path)
+        self._fastpath_enabled = False
+        self._fastpath_pin_hits = True
+        self._fastpath_key_builder: Optional[TwoLevelKeyBuilder] = None
+        self._fastpath_lookup_coordinator: Optional[LookupCoordinator] = None
+        self._fastpath_recompute_planner: Optional[SuffixRecomputePlanner] = None
+        self._fastpath_lookup_cache: dict[str, int] = {}
+        self._fastpath_recompute_plan_tokens: dict[str, int] = {}
+
         self.force_skip_save = bool(os.environ.get("LMCACHE_FORCE_SKIP_SAVE", False))
         self._requests_priority: dict[str, int] = {}
         self._invalid_block_ids: set[int] = set()
+
+        self._init_scheduler_fastpath(vllm_config)
+
+    def _init_scheduler_fastpath(self, vllm_config: "VllmConfig") -> None:
+        if self._role != KVConnectorRole.SCHEDULER:
+            return
+
+        self._fastpath_enabled = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache_v1_fastpath", False
+            )
+        )
+        self._fastpath_pin_hits = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache_v1_fastpath_pin", True
+            )
+        )
+
+        if not self._fastpath_enabled:
+            return
+
+        if not self.config.enable_scheduler_bypass_lookup or self.lmcache_engine is None:
+            logger.warning(
+                "lmcache_v1_fastpath requires scheduler bypass lookup "
+                "(enable_scheduler_bypass_lookup=true); falling back to lookup_client."
+            )
+            self._fastpath_enabled = False
+            return
+
+        token_database = getattr(self.lmcache_engine, "token_database", None)
+        storage_manager = getattr(self.lmcache_engine, "storage_manager", None)
+        if token_database is None or storage_manager is None:
+            logger.warning(
+                "lmcache_v1_fastpath disabled: lmcache_engine token_database or "
+                "storage_manager is not initialized."
+            )
+            self._fastpath_enabled = False
+            return
+
+        self._fastpath_key_builder = self._build_fastpath_key_builder(vllm_config)
+        # Keep default behavior backward-compatible. Two-level keying can be enabled
+        # in a dedicated migration when worker/scheduler keyspaces are switched.
+        self._fastpath_key_builder.enable(False)
+
+        none_hash = self._get_token_db_none_hash(token_database)
+        hash_func = getattr(token_database, "hash_func", hash)
+        self._fastpath_lookup_coordinator = LookupCoordinator(
+            storage_manager=storage_manager,
+            key_builder=self._fastpath_key_builder,
+            enable_async_load=False,
+            hash_func=hash_func,
+            none_hash=none_hash,
+            key_maker=lambda chunk_hash: token_database._make_key_by_hash(chunk_hash),
+        )
+        self._fastpath_recompute_planner = SuffixRecomputePlanner(
+            key_builder=self._fastpath_key_builder,
+            storage_manager=None,
+            enable_backfill=False,
+            default_chunk_size=self._lmcache_chunk_size,
+            hash_func=hash_func,
+            none_hash=none_hash,
+            key_maker=lambda chunk_hash: token_database._make_key_by_hash(chunk_hash),
+        )
+        logger.info(
+            "Enabled scheduler fastpath (chunk=%d, pin=%s).",
+            self._lmcache_chunk_size,
+            self._fastpath_pin_hits,
+        )
+
+    def _build_fastpath_key_builder(
+        self,
+        vllm_config: "VllmConfig",
+    ) -> TwoLevelKeyBuilder:
+        key_builder = TwoLevelKeyBuilder()
+
+        metadata = self.lmcache_engine_metadata
+        model_name = getattr(metadata, "model_name", None) or getattr(
+            vllm_config.model_config, "model", "unknown"
+        )
+        kv_dtype = getattr(metadata, "kv_dtype", torch.float16)
+        tokenizer_name = getattr(vllm_config.model_config, "tokenizer", None)
+        vocab_size = getattr(vllm_config.model_config, "vocab_size", None)
+        if vocab_size is None and hasattr(vllm_config.model_config, "get_vocab_size"):
+            try:
+                vocab_size = vllm_config.model_config.get_vocab_size()
+            except Exception:
+                vocab_size = None
+
+        rope_theta = getattr(vllm_config.model_config, "rope_theta", None)
+        rope_scaling = getattr(vllm_config.model_config, "rope_scaling", None)
+        max_position = getattr(vllm_config.model_config, "max_model_len", None)
+        tp_size = getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
+        pp_size = getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1)
+
+        key_builder.set_execution_from_metadata(
+            model_name=model_name,
+            kv_dtype=kv_dtype,
+            tp_size=tp_size,
+            pp_size=pp_size,
+            tokenizer_name=tokenizer_name,
+            vocab_size=vocab_size,
+            rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
+            max_position=max_position,
+        )
+        return key_builder
+
+    def _get_token_db_none_hash(self, token_database: Any) -> int:
+        if hasattr(token_database, "_get_init_hash"):
+            try:
+                return int(token_database._get_init_hash())
+            except Exception:
+                return 0
+        return 0
+
+    def _prepare_lookup_inputs(
+        self,
+        request: "Request",
+    ) -> tuple[list[int], Optional[dict]]:
+        # all_token_ids covers resumed/preempted requests
+        token_ids = list(request.all_token_ids)
+
+        # If the request has multimodal hashes, apply them to the token ids
+        mm_hashes, mm_positions = extract_mm_features(request)
+        if mm_hashes and mm_positions:
+            # TODO(Jiayi): Optimize this
+            token_ids_tensor = torch.tensor(request.prompt_token_ids)
+            apply_mm_hashes_to_token_ids(token_ids_tensor, mm_hashes, mm_positions)
+            token_ids = token_ids_tensor.tolist()
+
+        request_configs = extract_request_configs(request.sampling_params)
+        if self.skip_last_n_tokens > 0:
+            token_ids = token_ids[: -self.skip_last_n_tokens]
+        return token_ids, request_configs
+
+    def _build_fastpath_matcher(
+        self,
+        request_configs: Optional[dict],
+    ) -> PrefixMatcher:
+        assert self.lmcache_engine is not None
+        assert self._fastpath_key_builder is not None
+        token_database = self.lmcache_engine.token_database
+        storage_manager = self.lmcache_engine.storage_manager
+        assert storage_manager is not None
+
+        strategy = None
+        if self._fastpath_lookup_coordinator is not None:
+            strategy = self._fastpath_lookup_coordinator.strategy
+
+        return PrefixMatcher(
+            storage_manager=storage_manager,
+            key_builder=self._fastpath_key_builder,
+            strategy=strategy,
+            hash_func=getattr(token_database, "hash_func", hash),
+            none_hash=self._get_token_db_none_hash(token_database),
+            key_maker=lambda chunk_hash: token_database._make_key_by_hash(
+                chunk_hash, request_configs
+            ),
+        )
+
+    def _pin_fastpath_hit(
+        self,
+        req_id: str,
+        token_ids: list[int],
+        hit_tokens: int,
+        request_configs: Optional[dict],
+    ) -> int:
+        if not self._fastpath_pin_hits or hit_tokens <= 0:
+            return hit_tokens
+        assert self.lmcache_engine is not None
+
+        token_database = self.lmcache_engine.token_database
+        hashes: list[int] = []
+        offsets: list[int] = []
+        for start, end, key in token_database.process_tokens(
+            token_ids, make_key=False, request_configs=request_configs
+        ):
+            if end > hit_tokens:
+                break
+            hashes.append(int(key))
+            offsets.append(int(end - start))
+
+        if not hashes:
+            return 0
+
+        return self.lmcache_engine.lookup(
+            hashes=hashes,
+            offsets=offsets,
+            lookup_id=req_id,
+            pin=True,
+            request_configs=request_configs,
+        )
+
+    def _lookup_fastpath(
+        self,
+        req_id: str,
+        token_ids: list[int],
+        request_configs: Optional[dict],
+    ) -> int:
+        if req_id in self._fastpath_lookup_cache:
+            return self._fastpath_lookup_cache[req_id]
+
+        matcher = self._build_fastpath_matcher(request_configs)
+        match_result = matcher.find_longest_prefix_hit(
+            token_ids=token_ids,
+            block_size=self._lmcache_chunk_size,
+            max_hit_length=len(token_ids),
+        )
+        hit_tokens = int(match_result.hit_length)
+        hit_tokens = self._pin_fastpath_hit(
+            req_id=req_id,
+            token_ids=token_ids,
+            hit_tokens=hit_tokens,
+            request_configs=request_configs,
+        )
+
+        if self._fastpath_recompute_planner is not None:
+            plan = self._fastpath_recompute_planner.create_plan(
+                hit_length=hit_tokens,
+                total_tokens=len(token_ids),
+                block_size=self._lmcache_chunk_size,
+            )
+            self._fastpath_recompute_plan_tokens[req_id] = plan.start_token
+
+        self._fastpath_lookup_cache[req_id] = hit_tokens
+        return hit_tokens
 
     def _check_legacy_register_kv_caches(self) -> None:
         """Check for legacy connector without register_kv_caches implementation."""
@@ -1235,44 +1473,51 @@ class LMCacheConnectorV1Impl:
             return 0
 
         req_id = request.request_id
+        token_ids, request_configs = self._prepare_lookup_inputs(request)
+        self._requests_priority[req_id] = getattr(request, "priority", 0)
 
-        # lookup_client is always initialized for scheduler role
-        assert self.lookup_client is not None
-
-        if (
-            num_external_hit_tokens := self.lookup_client.lookup_cache(lookup_id=req_id)
-        ) != -1:
-            # -1 means no result cached
-            # None or int means ongoing (async) or cached result
-            logger.debug(
-                f"Found {num_external_hit_tokens} hit tokens for request"
-                f" {req_id} in the lookup cache."
-            )
+        num_external_hit_tokens: Optional[int]
+        if self._fastpath_enabled:
+            try:
+                num_external_hit_tokens = self._lookup_fastpath(
+                    req_id=req_id,
+                    token_ids=token_ids,
+                    request_configs=request_configs,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Fastpath lookup failed for request %s: %s. "
+                    "Falling back to lookup_client.",
+                    req_id,
+                    exc,
+                )
+                self._fastpath_lookup_cache.pop(req_id, None)
+                self._fastpath_recompute_plan_tokens.pop(req_id, None)
+                num_external_hit_tokens = None
         else:
-            logger.debug(f"Looking up cache for the first time for request {req_id}!")
-            self._requests_priority[req_id] = getattr(request, "priority", 0)
+            num_external_hit_tokens = None
 
-            # token_ids = request.prompt_token_ids
-            # all token ids covers the preemption case
-            token_ids = request.all_token_ids
-
-            # If the request has multimodal hashes, apply them to the token ids
-            mm_hashes, mm_positions = extract_mm_features(request)
-            if mm_hashes and mm_positions:
-                # TODO(Jiayi): Optimize this
-                token_ids = torch.tensor(request.prompt_token_ids)
-                apply_mm_hashes_to_token_ids(token_ids, mm_hashes, mm_positions)
-                token_ids = token_ids.tolist()
-
-            request_configs = extract_request_configs(request.sampling_params)
-            if self.skip_last_n_tokens > 0:
-                token_ids = token_ids[: -self.skip_last_n_tokens]
-
-            num_external_hit_tokens = self.lookup_client.lookup(
-                token_ids,
-                lookup_id=req_id,
-                request_configs=request_configs,
-            )
+        if num_external_hit_tokens is None:
+            # lookup_client is always initialized for scheduler role
+            assert self.lookup_client is not None
+            if (
+                num_external_hit_tokens := self.lookup_client.lookup_cache(
+                    lookup_id=req_id
+                )
+            ) != -1:
+                # -1 means no result cached
+                # None or int means ongoing (async) or cached result
+                logger.debug(
+                    f"Found {num_external_hit_tokens} hit tokens for request"
+                    f" {req_id} in the lookup cache."
+                )
+            else:
+                logger.debug(f"Looking up cache for the first time for request {req_id}!")
+                num_external_hit_tokens = self.lookup_client.lookup(
+                    token_ids,
+                    lookup_id=req_id,
+                    request_configs=request_configs,
+                )
 
         if num_external_hit_tokens is None:
             logger.debug(
@@ -1351,6 +1596,8 @@ class LMCacheConnectorV1Impl:
         # successfully scheduled.
         assert self.lookup_client is not None
         self.lookup_client.clear_lookup_status(request.request_id)
+        self._fastpath_lookup_cache.pop(request.request_id, None)
+        self._fastpath_recompute_plan_tokens.pop(request.request_id, None)
 
         kv_transfer_params = (
             request.kv_transfer_params
@@ -1432,6 +1679,8 @@ class LMCacheConnectorV1Impl:
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
+            self._fastpath_lookup_cache.pop(finished_req_id, None)
+            self._fastpath_recompute_plan_tokens.pop(finished_req_id, None)
 
         # We should load KV for:
         # 1. new requests
@@ -1617,6 +1866,8 @@ class LMCacheConnectorV1Impl:
             self, "_layerwise_save_storers"
         ):
             self._layerwise_save_storers.pop(request.request_id, None)
+        self._fastpath_lookup_cache.pop(request.request_id, None)
+        self._fastpath_recompute_plan_tokens.pop(request.request_id, None)
 
         # Cleanup if request was aborted
         if request.status == RequestStatus.FINISHED_ABORTED and self.async_loading:
