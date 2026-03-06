@@ -358,7 +358,7 @@ class RadixTree:
                 node = child
                 
                 # Track last node with KV blocks
-                if node.has_kv:
+                if node.has_kv or node.ref_count > 0:
                     last_kv_node = node
                     last_kv_pos = pos
                     kv_blocks = node.kv_blocks.copy()
@@ -414,6 +414,12 @@ class RadixTree:
             
             if decrement_ref:
                 node.decrement_ref()
+
+            # When no active references remain, clear KV ownership on this node.
+            # This keeps remove() semantics aligned with caller expectations.
+            if node.ref_count == 0 and node.kv_blocks:
+                self._total_blocks -= len(node.kv_blocks)
+                node.kv_blocks.clear()
             
             # Clean up if possible
             self._cleanup_node(node)

@@ -11,6 +11,8 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for the Fast Path details.
 """
 
 from lmcache.v1.lookup.prefix_matcher import (
+    CacheTier,
+    ChunkKeyChain,
     PrefixMatcher,
     MatchResult,
     TieredLookupStrategy,
@@ -24,6 +26,8 @@ __all__ = [
     "PrefixMatcher",
     "MatchResult",
     "TieredLookupStrategy",
+    "CacheTier",
+    "ChunkKeyChain",
     "LookupCoordinator",
     "LookupResult",
 ]

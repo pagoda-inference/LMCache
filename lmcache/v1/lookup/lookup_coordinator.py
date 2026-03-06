@@ -12,7 +12,7 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for the Fast Path details.
 
 # Standard
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import asyncio
 import time
 
@@ -172,6 +172,10 @@ class LookupCoordinator:
         strategy: Optional[TieredLookupStrategy] = None,
         enable_async_load: bool = True,
         max_load_timeout_ms: float = 500.0,
+        hash_func: Optional[Callable[[Any], int]] = None,
+        none_hash: int = 0,
+        key_maker: Optional[Callable[[int], Any]] = None,
+        request_configs: Optional[dict] = None,
     ):
         """
         Initialize the lookup coordinator.
@@ -193,7 +197,11 @@ class LookupCoordinator:
         self.prefix_matcher = PrefixMatcher(
             storage_manager=storage_manager,
             key_builder=key_builder,
-            strategy=strategy,
+            strategy=self.strategy,
+            hash_func=hash_func,
+            none_hash=none_hash,
+            key_maker=key_maker,
+            request_configs=request_configs,
         )
         
         # Metrics
@@ -273,7 +281,8 @@ class LookupCoordinator:
         total_latency_ms = (time.perf_counter() - start_time) * 1000
         hit_length = match_result.hit_length
         
-        self.metrics.record_hit(hit_length, match_result.tier)
+        if match_result.tier is not None:
+            self.metrics.record_hit(hit_length, match_result.tier)
         
         return LookupResult(
             hit_length=hit_length,
@@ -361,7 +370,7 @@ class LookupCoordinator:
     async def _async_load_kv_blocks(
         self,
         request_id: str,
-        hit_blocks: List[Tuple[int, CacheTier]],
+        hit_blocks: List[Tuple[Any, CacheTier]],
         tier: CacheTier,
     ) -> Any:
         """
@@ -405,7 +414,7 @@ class LookupCoordinator:
     
     async def _do_load_kv_blocks(
         self,
-        hit_blocks: List[Tuple[int, CacheTier]],
+        hit_blocks: List[Tuple[Any, CacheTier]],
         tier: CacheTier,
     ) -> Any:
         """
@@ -416,20 +425,22 @@ class LookupCoordinator:
         # Extract chunk keys
         chunk_keys = [key for key, _ in hit_blocks]
         
-        # Load from storage manager
-        # The actual implementation depends on LMCache's storage interface
-        if hasattr(self.storage_manager, 'get_batch'):
-            # Batch load if available
-            return await self.storage_manager.get_batch_async(
-                chunk_keys, tier.value
-            )
-        else:
-            # Fall back to individual loads
-            blocks = []
-            for key, t in hit_blocks:
-                block = self.storage_manager.get(key, t.value)
-                blocks.append(block)
-            return blocks
+        location = self._get_location_for_tier(tier)
+
+        # Preferred async path
+        if hasattr(self.storage_manager, "get_batch_async"):
+            return await self.storage_manager.get_batch_async(chunk_keys, location)
+
+        # LMCache StorageManager path
+        if hasattr(self.storage_manager, "batched_get"):
+            return self.storage_manager.batched_get(chunk_keys, location=location)
+
+        # Fall back to individual loads
+        blocks = []
+        for key, _ in hit_blocks:
+            if hasattr(self.storage_manager, "get"):
+                blocks.append(self.storage_manager.get(key, location=location))
+        return blocks
     
     def _create_fallback_result(
         self,
@@ -449,6 +460,13 @@ class LookupCoordinator:
             lookup_latency_ms=latency_ms,
             fallback_reason=reason,
         )
+
+    def _get_location_for_tier(self, tier: CacheTier) -> Optional[str]:
+        if tier == CacheTier.HOT:
+            return "LocalCPUBackend"
+        if tier == CacheTier.LOCAL:
+            return "LocalDiskBackend"
+        return "RemoteBackend"
     
     def cancel_pending_load(self, request_id: str) -> None:
         """Cancel a pending load operation."""

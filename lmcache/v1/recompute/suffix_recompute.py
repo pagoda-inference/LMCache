@@ -16,11 +16,16 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for Fast Path details.
 # Standard
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import inspect
 import time
+
+# Third Party
+import torch
 
 # First Party
 from lmcache.logging import init_logger
+from lmcache.utils import CacheEngineKey
 from lmcache.v1.keying import TwoLevelKeyBuilder
 
 logger = init_logger(__name__)
@@ -214,6 +219,10 @@ class SuffixRecomputePlanner:
         storage_manager=None,
         enable_backfill: bool = True,
         default_chunk_size: int = 512,
+        hash_func: Optional[Callable[[Any], int]] = None,
+        none_hash: int = 0,
+        key_maker: Optional[Callable[[int], Any]] = None,
+        request_configs: Optional[dict] = None,
     ):
         """
         Initialize the suffix recompute planner.
@@ -228,6 +237,11 @@ class SuffixRecomputePlanner:
         self.storage_manager = storage_manager
         self.enable_backfill = enable_backfill
         self.default_chunk_size = default_chunk_size
+        self._hash_func = hash_func or hash
+        self._none_hash = none_hash
+        self._key_maker = key_maker or self._build_default_key_maker(
+            request_configs
+        )
         
         # Metrics
         self.metrics = RecomputeMetrics()
@@ -296,7 +310,7 @@ class SuffixRecomputePlanner:
             end_token=end_token,
             num_tokens=num_tokens,
             hit_length=hit_length,
-            needs_backfill=self.enable_backfill,
+            needs_backfill=self.enable_backfill and self.storage_manager is not None,
             chunk_size=chunk_size,
             priority=min(num_tokens // 100, 10),  # Higher for longer suffixes
         )
@@ -474,29 +488,59 @@ class SuffixRecomputePlanner:
             Tuple[Any, float]: (KV blocks, compute latency ms)
         """
         compute_start = time.perf_counter()
-        
-        # This is a placeholder that should integrate with vLLM's model runner
-        # The actual implementation would:
-        # 1. Initialize KV cache from prefix blocks
-        # 2. Process suffix tokens in chunks
-        # 3. Return the computed KV blocks
-        
-        # Placeholder: just return the latency
-        kv_blocks = None
-        
-        # Simulate computation time based on token count
-        # In reality, this calls model_runner.execute_model()
-        num_tokens = len(suffix_tokens)
-        _ = num_tokens  # Avoid unused variable warning
-        
-        compute_ms = (time.perf_counter() - compute_start) * 1000
-        
-        logger.debug(
-            f"Chunked compute for {request_id}: "
-            f"{num_tokens} tokens in {compute_ms:.2f}ms"
+        tokens = list(suffix_tokens)
+        if len(tokens) == 0:
+            return [], (time.perf_counter() - compute_start) * 1000
+
+        candidates: List[Tuple[str, Callable[..., Any]]] = []
+        if hasattr(model_runner, "execute_chunked_prefill"):
+            candidates.append(
+                ("execute_chunked_prefill", model_runner.execute_chunked_prefill)
+            )
+        if hasattr(model_runner, "execute_model"):
+            candidates.append(("execute_model", model_runner.execute_model))
+        if callable(model_runner):
+            candidates.append(("__call__", model_runner))
+
+        if not candidates:
+            raise RuntimeError(
+                "model_runner does not expose execute_chunked_prefill, "
+                "execute_model, or callable entrypoint"
+            )
+
+        last_err: Optional[Exception] = None
+        for adapter_name, fn in candidates:
+            try:
+                result = await self._invoke_model_runner(
+                    fn=fn,
+                    request_id=request_id,
+                    suffix_tokens=tokens,
+                    prefix_length=prefix_length,
+                    chunk_size=chunk_size,
+                )
+                kv_blocks = self._extract_kv_blocks(result)
+                compute_ms = (time.perf_counter() - compute_start) * 1000
+                logger.debug(
+                    "Chunked compute for %s via %s: %d tokens in %.2fms",
+                    request_id,
+                    adapter_name,
+                    len(tokens),
+                    compute_ms,
+                )
+                return kv_blocks, compute_ms
+            except Exception as exc:  # pragma: no cover - defensive fallback
+                last_err = exc
+                logger.debug(
+                    "Model runner adapter %s failed for %s: %s",
+                    adapter_name,
+                    request_id,
+                    exc,
+                )
+
+        assert last_err is not None
+        raise RuntimeError(
+            f"All model runner adapters failed for {request_id}: {last_err}"
         )
-        
-        return kv_blocks, compute_ms
     
     async def _backfill_kv_cache(
         self,
@@ -524,31 +568,244 @@ class SuffixRecomputePlanner:
         """
         if self.storage_manager is None or kv_blocks is None:
             return False
-        
+
         try:
-            # Compute chunk keys for the newly computed blocks
-            # The suffix starts at prefix_length
-            suffix_tokens = token_ids[prefix_length:]
-            num_suffix_blocks = len(suffix_tokens) // block_size
-            
-            for i in range(num_suffix_blocks):
-                start = prefix_length + i * block_size
+            if block_size <= 0:
+                return False
+
+            all_tokens = list(token_ids)
+            aligned_prefix = (prefix_length // block_size) * block_size
+            if aligned_prefix != prefix_length:
+                logger.warning(
+                    "prefix_length=%d is not aligned to block_size=%d, "
+                    "using aligned_prefix=%d for backfill",
+                    prefix_length,
+                    block_size,
+                    aligned_prefix,
+                )
+
+            block_ranges: List[Tuple[int, int]] = []
+            for start in range(aligned_prefix, len(all_tokens), block_size):
                 end = start + block_size
-                
-                # Compute content hash for this block
-                block_tokens = tuple(token_ids[start:end])
-                # Note: This should use the rolling hash chain
-                # For now, simplified version
-                
-                # Store the KV block
-                # In reality, this would extract the specific KV slice
-                pass
-            
-            logger.debug(
-                f"Backfilled {num_suffix_blocks} blocks for {request_id}"
-            )
+                if end > len(all_tokens):
+                    break
+                block_ranges.append((start, end))
+
+            if not block_ranges:
+                return False
+
+            payloads = self._normalize_kv_blocks(kv_blocks)
+            if not payloads:
+                return False
+
+            # If the runner returns fewer blocks than expected, backfill the prefix
+            # that is available and skip the rest.
+            if len(payloads) < len(block_ranges):
+                logger.warning(
+                    "Backfill for %s got fewer payloads than expected: %d < %d",
+                    request_id,
+                    len(payloads),
+                    len(block_ranges),
+                )
+            num_blocks = min(len(payloads), len(block_ranges))
+            payloads = payloads[:num_blocks]
+            block_ranges = block_ranges[:num_blocks]
+
+            prev_hash = self._none_hash
+            for start in range(0, aligned_prefix, block_size):
+                end = start + block_size
+                if end > len(all_tokens):
+                    break
+                prev_hash = self._compute_content_hash(prev_hash, all_tokens[start:end])
+
+            keys: List[Any] = []
+            memory_objs: List[Any] = []
+            for payload, (start, end) in zip(payloads, block_ranges, strict=False):
+                content_hash = self._compute_content_hash(
+                    prev_hash,
+                    all_tokens[start:end],
+                )
+                prev_hash = content_hash
+
+                final_hash = self.key_builder.build_final_key(content_hash)
+                key = self._key_maker(final_hash)
+
+                if self._contains_key(key):
+                    continue
+
+                memory_obj = self._materialize_memory_obj(payload)
+                if memory_obj is None:
+                    continue
+
+                keys.append(key)
+                memory_objs.append(memory_obj)
+
+            if not keys:
+                return False
+
+            batched_put = getattr(self.storage_manager, "batched_put", None)
+            single_put = getattr(self.storage_manager, "put", None)
+            if callable(batched_put):
+                batched_put(keys, memory_objs)
+            elif callable(single_put):
+                for key, memory_obj in zip(keys, memory_objs, strict=False):
+                    single_put(key, memory_obj)
+            else:
+                raise RuntimeError("storage_manager does not support put operations")
+
+            logger.debug("Backfilled %d blocks for %s", len(keys), request_id)
             return True
-            
+
         except Exception as e:
             logger.warning(f"Backfill failed for {request_id}: {e}")
             return False
+
+    def _build_default_key_maker(
+        self,
+        request_configs: Optional[dict],
+    ) -> Callable[[int], Any]:
+        if self.storage_manager is None:
+            return lambda chunk_hash: chunk_hash
+
+        metadata = getattr(self.storage_manager, "metadata", None)
+        required = ("model_name", "world_size", "worker_id", "kv_dtype")
+        if metadata is None or not all(hasattr(metadata, attr) for attr in required):
+            return lambda chunk_hash: chunk_hash
+
+        def _make_key(chunk_hash: int) -> CacheEngineKey:
+            return CacheEngineKey(
+                model_name=metadata.model_name,
+                world_size=metadata.world_size,
+                worker_id=metadata.worker_id,
+                chunk_hash=chunk_hash,
+                dtype=metadata.kv_dtype,
+                request_configs=request_configs,
+            )
+
+        return _make_key
+
+    async def _invoke_model_runner(
+        self,
+        fn: Callable[..., Any],
+        request_id: str,
+        suffix_tokens: List[int],
+        prefix_length: int,
+        chunk_size: int,
+    ) -> Any:
+        kwargs = {
+            "request_id": request_id,
+            "suffix_tokens": suffix_tokens,
+            "token_ids": suffix_tokens,
+            "input_tokens": suffix_tokens,
+            "input_ids": suffix_tokens,
+            "prefix_length": prefix_length,
+            "start_pos": prefix_length,
+            "chunk_size": chunk_size,
+        }
+        result = self._call_with_adapted_signature(fn, kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    def _call_with_adapted_signature(
+        self,
+        fn: Callable[..., Any],
+        kwargs: Dict[str, Any],
+    ) -> Any:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return fn(**kwargs)
+
+        params = sig.parameters
+        accepts_var_kwargs = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        )
+        if accepts_var_kwargs:
+            return fn(**kwargs)
+
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k in params}
+        if filtered_kwargs:
+            return fn(**filtered_kwargs)
+
+        # Fallback for minimal adapters using positional args.
+        positional = [
+            kwargs["request_id"],
+            kwargs["suffix_tokens"],
+            kwargs["prefix_length"],
+            kwargs["chunk_size"],
+        ]
+        return fn(*positional)
+
+    def _extract_kv_blocks(self, result: Any) -> Any:
+        if isinstance(result, dict):
+            for field in ("kv_blocks", "memory_objs", "blocks", "kv"):
+                if field in result:
+                    return result[field]
+            return result
+
+        if isinstance(result, tuple):
+            return result[0] if result else None
+
+        return result
+
+    def _normalize_kv_blocks(self, kv_blocks: Any) -> List[Any]:
+        if isinstance(kv_blocks, dict):
+            for field in ("kv_blocks", "memory_objs", "blocks", "kv"):
+                if field in kv_blocks:
+                    kv_blocks = kv_blocks[field]
+                    break
+
+        if isinstance(kv_blocks, torch.Tensor):
+            return [kv_blocks]
+        if isinstance(kv_blocks, list):
+            return kv_blocks
+        if isinstance(kv_blocks, tuple):
+            if len(kv_blocks) == 1:
+                return self._normalize_kv_blocks(kv_blocks[0])
+            return list(kv_blocks)
+        return [kv_blocks]
+
+    def _compute_content_hash(
+        self,
+        prefix_hash: int,
+        block_tokens: Sequence[int],
+    ) -> int:
+        token_tuple = tuple(int(t) for t in block_tokens)
+        return self._hash_func((prefix_hash, token_tuple, ()))
+
+    def _contains_key(self, key: Any) -> bool:
+        if self.storage_manager is None or not hasattr(self.storage_manager, "contains"):
+            return False
+        result = self.storage_manager.contains(key)
+        if isinstance(result, bool):
+            return result
+        return result is not None
+
+    def _materialize_memory_obj(self, payload: Any) -> Optional[Any]:
+        if self.storage_manager is None:
+            return None
+
+        source_tensor: Optional[torch.Tensor] = None
+        if isinstance(payload, torch.Tensor):
+            source_tensor = payload
+        elif hasattr(payload, "tensor"):
+            source_tensor = payload.tensor
+
+        if source_tensor is None:
+            return payload if hasattr(payload, "get_shape") else None
+
+        if not hasattr(self.storage_manager, "allocate"):
+            return None
+
+        memory_obj = self.storage_manager.allocate(
+            source_tensor.shape,
+            source_tensor.dtype,
+            busy_loop=False,
+        )
+        if memory_obj is None or getattr(memory_obj, "tensor", None) is None:
+            return None
+
+        memory_obj.tensor.copy_(source_tensor, non_blocking=False)
+        return memory_obj

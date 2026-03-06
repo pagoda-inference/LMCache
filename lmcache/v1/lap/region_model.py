@@ -14,6 +14,7 @@ See DEV_UNIFIED_PLAN.md Section 6.1 for Region Model details.
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
+import math
 import time
 
 
@@ -115,17 +116,14 @@ class RegionStats:
     def record_eviction(self) -> None:
         """Record an eviction."""
         self.total_evictions += 1
-        self.num_blocks -= 1
     
     def record_promotion(self) -> None:
         """Record a promotion."""
         self.total_promotions += 1
-        self.num_blocks -= 1
     
     def record_demotion(self) -> None:
         """Record a demotion."""
         self.total_demotions += 1
-        self.num_blocks -= 1
     
     def add_block(self, block_bytes: int) -> None:
         """Add a block to this region."""
@@ -227,10 +225,10 @@ class BlockMetadata:
         """
         # Recency factor: decay exponentially with time
         time_decay = 0.1  # Decay constant
-        recency = np.exp(-time_decay * self.time_since_last_access() / 60.0)
+        recency = math.exp(-time_decay * self.time_since_last_access() / 60.0)
         
         # Frequency factor: log-scaled access count
-        frequency = min(1.0, np.log1p(self.access_count) / 5.0)
+        frequency = min(1.0, math.log1p(self.access_count) / 5.0)
         
         # Position factor: earlier tokens are more reusable
         # Use the start position of the token range
@@ -505,21 +503,3 @@ class RegionManager:
             return CacheRegion.COLD
         return None
 
-
-# Import numpy conditionally for reuse score computation
-try:
-    import numpy as np
-except ImportError:
-    # Fallback for environments without numpy
-    class NumpyFallback:
-        @staticmethod
-        def exp(x):
-            import math
-            return math.exp(x)
-        
-        @staticmethod
-        def log1p(x):
-            import math
-            return math.log1p(x)
-    
-    np = NumpyFallback()

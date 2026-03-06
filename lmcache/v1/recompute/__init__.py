@@ -12,13 +12,15 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for the Fast Path details.
 """
 
 from lmcache.v1.recompute.suffix_recompute import (
-    SuffixRecomputePlanner,
     RecomputePlan,
     RecomputeResult,
+    RecomputeStrategy,
+    SuffixRecomputePlanner,
 )
 
 __all__ = [
     "SuffixRecomputePlanner",
     "RecomputePlan",
     "RecomputeResult",
+    "RecomputeStrategy",
 ]

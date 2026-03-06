@@ -6,8 +6,8 @@ This module provides a unified approach to KV cache management
 for LLM inference, integrating:
 
 1. **Keying** (keying/): Two-level chunk keys with rolling hash chains
-   - TwoLevelKeyBuilder: Computes (FmtKey, ChunkKey) pairs
-   - ExecutionKey: Request-local key context with hash chains
+   - TwoLevelKeyBuilder: Combines content hash with execution hash
+   - ExecutionKey: Immutable execution-environment signature
 
 2. **Lookup** (lookup/): Tiered prefix matching and KV loading
    - PrefixMatcher: Find longest prefix cache hits
@@ -34,61 +34,60 @@ __version__ = "1.0.0"
 
 # Keying components
 from lmcache.v1.keying import (
-    TwoLevelKeyBuilder,
-    FmtKey,
-    ChunkKey,
-    KeyBuilderConfig,
     ExecutionKey,
-    ExecutionKeyContext,
-    HashChainState,
+    ExecutionKeyBuilder,
+    ExecutionSignatures,
+    TwoLevelKeyBuilder,
+    compute_final_key,
 )
 
 # Lookup components
 from lmcache.v1.lookup import (
-    PrefixMatcher,
-    MatchResult,
-    TieredLookupStrategy,
     CacheTier,
+    ChunkKeyChain,
     LookupCoordinator,
     LookupResult,
+    MatchResult,
+    PrefixMatcher,
+    TieredLookupStrategy,
 )
 
 # Recompute components
 from lmcache.v1.recompute import (
-    SuffixRecomputePlanner,
     RecomputePlan,
     RecomputeResult,
+    RecomputeStrategy,
+    SuffixRecomputePlanner,
 )
 
 # LAP components
 from lmcache.v1.lap import (
-    CacheRegion,
-    RegionConfig,
-    RegionStats,
-    PlacementPolicy,
-    PlacementDecision,
-    PlacementScorer,
-    EvictionPolicy,
     EvictionCandidate,
     EvictionCost,
-    RemapPlanner,
-    RemapBudget,
-    RemapResult,
+    EvictionPolicy,
     LAPCoordinator,
+    PlacementDecision,
+    PlacementPolicy,
+    PlacementScorer,
+    RegionConfig,
+    RegionStats,
+    CacheRegion,
+    RemapBudget,
+    RemapPlanner,
+    RemapResult,
 )
 
 __all__ = [
     # Version
     "__version__",
     # Keying
-    "TwoLevelKeyBuilder",
-    "FmtKey",
-    "ChunkKey",
-    "KeyBuilderConfig",
     "ExecutionKey",
-    "ExecutionKeyContext",
-    "HashChainState",
+    "ExecutionKeyBuilder",
+    "ExecutionSignatures",
+    "TwoLevelKeyBuilder",
+    "compute_final_key",
     # Lookup
+    "ChunkKeyChain",
     "PrefixMatcher",
     "MatchResult",
     "TieredLookupStrategy",
@@ -99,6 +98,7 @@ __all__ = [
     "SuffixRecomputePlanner",
     "RecomputePlan",
     "RecomputeResult",
+    "RecomputeStrategy",
     # LAP
     "CacheRegion",
     "RegionConfig",

@@ -301,8 +301,9 @@ class ExecutionKeyBuilder:
         # Create canonical representation for hashing
         canonical = self._create_canonical_string()
         
-        # Compute hash
-        key_hash = self._hash_string(canonical)
+        # Compute hash (hex -> int for stable numeric key semantics)
+        key_hash_hex = self._hash_string(canonical)
+        key_hash = int(key_hash_hex, 16)
         
         # Create short readable string for debugging
         key_str = self._create_key_str()

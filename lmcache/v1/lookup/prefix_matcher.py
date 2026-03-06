@@ -13,12 +13,12 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for the Fast Path details.
 # Standard
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import time
 
 # First Party
-from lmcache.config import LMCacheEngineMetadata
 from lmcache.logging import init_logger
+from lmcache.utils import CacheEngineKey
 from lmcache.v1.keying import TwoLevelKeyBuilder
 
 logger = init_logger(__name__)
@@ -44,7 +44,7 @@ class MatchResult:
         lookup_latency_ms: Time taken for lookup in milliseconds
     """
     hit_length: int = 0
-    hit_blocks: List[Tuple[int, CacheTier]] = field(default_factory=list)
+    hit_blocks: List[Tuple[Any, CacheTier]] = field(default_factory=list)
     partial_hit: bool = False
     tier: Optional[CacheTier] = None
     lookup_latency_ms: float = 0.0
@@ -71,7 +71,7 @@ class ChunkKeyChain:
     K(i) = Hash(K(i-1), tokens_i, extra_i)
     """
     # The chunk keys (final keys after two-level keying)
-    chunk_keys: List[int]
+    chunk_keys: List[Any]
     
     # The corresponding token ranges (start, end) for each chunk
     token_ranges: List[Tuple[int, int]]
@@ -85,7 +85,7 @@ class ChunkKeyChain:
     def __iter__(self):
         return iter(self.chunk_keys)
     
-    def get_key(self, chunk_idx: int) -> int:
+    def get_key(self, chunk_idx: int) -> Any:
         """Get the chunk key at the given index."""
         return self.chunk_keys[chunk_idx]
     
@@ -169,6 +169,10 @@ class PrefixMatcher:
         storage_manager,  # LMCache storage manager
         key_builder: TwoLevelKeyBuilder,
         strategy: Optional[TieredLookupStrategy] = None,
+        hash_func: Optional[Callable[[Any], int]] = None,
+        none_hash: int = 0,
+        key_maker: Optional[Callable[[int], Any]] = None,
+        request_configs: Optional[dict] = None,
     ):
         """
         Initialize the prefix matcher.
@@ -181,6 +185,9 @@ class PrefixMatcher:
         self.storage_manager = storage_manager
         self.key_builder = key_builder
         self.strategy = strategy or TieredLookupStrategy()
+        self._hash_func = hash_func or hash
+        self._none_hash = none_hash
+        self._key_maker = key_maker or self._build_default_key_maker(request_configs)
         
         # Metrics
         self._lookup_count = 0
@@ -213,12 +220,12 @@ class PrefixMatcher:
         num_tokens = len(token_ids)
         num_full_blocks = num_tokens // block_size
         
-        chunk_keys: List[int] = []
+        chunk_keys: List[Any] = []
         token_ranges: List[Tuple[int, int]] = []
         
         # Initialize rolling hash state
         # This mirrors vLLM's hash_block_tokens logic
-        prev_hash = 0  # NONE_HASH equivalent
+        prev_hash = self._none_hash
         
         for i in range(num_full_blocks):
             start = i * block_size
@@ -277,7 +284,7 @@ class PrefixMatcher:
         start_time = time.perf_counter()
         
         if max_hit_length is None:
-            max_hit_length = len(token_ids) - 1
+            max_hit_length = len(token_ids)
         
         # Compute chunk key chain
         key_chain = self.compute_chunk_key_chain(token_ids, block_size, extra_keys)
@@ -286,7 +293,7 @@ class PrefixMatcher:
             return MatchResult(hit_length=0)
         
         # Find longest prefix hit
-        hit_blocks: List[Tuple[int, CacheTier]] = []
+        hit_blocks: List[Tuple[Any, CacheTier]] = []
         hit_tier: Optional[CacheTier] = None
         num_hit_blocks = 0
         
@@ -300,7 +307,7 @@ class PrefixMatcher:
             found = False
             for tier in self.strategy.tier_order:
                 if self._lookup_in_tier(chunk_key, tier):
-                    hit_blocks.append((chunk_key, tier))
+                    hit_blocks.append((self._to_storage_key(chunk_key), tier))
                     num_hit_blocks += 1
                     if hit_tier is None:
                         hit_tier = tier
@@ -363,7 +370,7 @@ class PrefixMatcher:
         if max_hit_length is None:
             max_hit_length = key_chain.token_ranges[-1][1]
         
-        hit_blocks: List[Tuple[int, CacheTier]] = []
+        hit_blocks: List[Tuple[Any, CacheTier]] = []
         hit_tier: Optional[CacheTier] = None
         num_hit_blocks = 0
         
@@ -375,7 +382,7 @@ class PrefixMatcher:
             found = False
             for tier in self.strategy.tier_order:
                 if self._lookup_in_tier(chunk_key, tier):
-                    hit_blocks.append((chunk_key, tier))
+                    hit_blocks.append((self._to_storage_key(chunk_key), tier))
                     num_hit_blocks += 1
                     if hit_tier is None:
                         hit_tier = tier
@@ -443,18 +450,20 @@ class PrefixMatcher:
         Returns:
             int: The computed hash
         """
-        import hashlib
-        
-        # Create hash input
-        data = f"{prev_hash:016x}:{block_tokens}"
-        if extra is not None:
-            data += f":{extra}"
-        
-        # Compute SHA256 and take first 64 bits
-        hash_bytes = hashlib.sha256(data.encode()).digest()[:8]
-        return int.from_bytes(hash_bytes, byteorder='big')
+        if extra is None:
+            canonical_extra: Tuple[Any, ...] = ()
+        elif isinstance(extra, tuple):
+            canonical_extra = extra
+        elif isinstance(extra, list):
+            canonical_extra = tuple(extra)
+        else:
+            canonical_extra = (extra,)
+
+        # Keep the same tuple shape as TokenDatabase hashing logic:
+        # (prefix_hash, tokens_tuple, extra_tuple)
+        return self._hash_func((prev_hash, block_tokens, canonical_extra))
     
-    def _lookup_in_tier(self, chunk_key: int, tier: CacheTier) -> bool:
+    def _lookup_in_tier(self, chunk_key: Any, tier: CacheTier) -> bool:
         """
         Lookup a chunk key in a specific tier.
         
@@ -465,15 +474,64 @@ class PrefixMatcher:
         Returns:
             bool: True if found, False otherwise
         """
-        # This is a placeholder that should be integrated with LMCache storage
-        # The actual implementation depends on LMCache's storage manager interface
-        
+        storage_key = self._to_storage_key(chunk_key)
+        search_range = self._get_search_range_for_tier(tier)
+
+        # Primary path: LMCache StorageManager.contains(key, search_range=...)
+        if hasattr(self.storage_manager, "contains"):
+            try:
+                result = self.storage_manager.contains(
+                    storage_key, search_range=search_range, pin=False
+                )
+            except TypeError:
+                # Fall back for adapters with different signatures
+                try:
+                    result = self.storage_manager.contains(storage_key, search_range)
+                except Exception:
+                    return False
+
+            if isinstance(result, bool):
+                return result
+            return result is not None
+
+        # Adapter path
+        if hasattr(self.storage_manager, "contains_key"):
+            try:
+                return bool(self.storage_manager.contains_key(storage_key, tier.value))
+            except Exception:
+                return False
+
+        return False
+
+    def _build_default_key_maker(
+        self,
+        request_configs: Optional[dict],
+    ) -> Callable[[int], Any]:
+        metadata = getattr(self.storage_manager, "metadata", None)
+        required = ("model_name", "world_size", "worker_id", "kv_dtype")
+        if metadata is None or not all(hasattr(metadata, attr) for attr in required):
+            return lambda chunk_hash: chunk_hash
+
+        def _make_key(chunk_hash: int) -> CacheEngineKey:
+            return CacheEngineKey(
+                model_name=metadata.model_name,
+                world_size=metadata.world_size,
+                worker_id=metadata.worker_id,
+                chunk_hash=chunk_hash,
+                dtype=metadata.kv_dtype,
+                request_configs=request_configs,
+            )
+
+        return _make_key
+
+    def _to_storage_key(self, chunk_key: Any) -> Any:
+        if isinstance(chunk_key, int):
+            return self._key_maker(chunk_key)
+        return chunk_key
+
+    def _get_search_range_for_tier(self, tier: CacheTier) -> List[str]:
         if tier == CacheTier.HOT:
-            # Hot tier: in-memory lookup
-            return self.storage_manager.contains(chunk_key, "hot")
-        elif tier == CacheTier.LOCAL:
-            # Local tier: local storage lookup
-            return self.storage_manager.contains(chunk_key, "local")
-        else:
-            # Remote tier: remote storage lookup
-            return self.storage_manager.contains(chunk_key, "remote")
+            return ["LocalCPUBackend"]
+        if tier == CacheTier.LOCAL:
+            return ["LocalDiskBackend"]
+        return ["RemoteBackend", "P2PBackend", "PDBackend", "NixlStorageBackend"]

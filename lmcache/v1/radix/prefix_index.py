@@ -257,17 +257,20 @@ class RadixPrefixIndex:
             List of BatchPrefixResult for each request
         """
         results = []
-        prefix_to_requests: Dict[int, List[int]] = {}  # matched_length -> request_ids
+        # matched_prefix_tokens -> request_ids
+        prefix_to_requests: Dict[Tuple[int, ...], List[int]] = {}
+        request_tokens_map = {rid: tuple(tokens) for tokens, rid in requests}
         
         with self._lock:
             for tokens, request_id in requests:
                 match = self._tree.find_longest_prefix(tokens)
                 
-                # Track which requests share prefixes
+                # Track which requests share the same matched prefix.
                 if match.matched_length > 0:
-                    if match.matched_length not in prefix_to_requests:
-                        prefix_to_requests[match.matched_length] = []
-                    prefix_to_requests[match.matched_length].append(request_id)
+                    matched_prefix = tuple(tokens[: match.matched_length])
+                    if matched_prefix not in prefix_to_requests:
+                        prefix_to_requests[matched_prefix] = []
+                    prefix_to_requests[matched_prefix].append(request_id)
                 
                 results.append(BatchPrefixResult(
                     request_id=request_id,
@@ -278,7 +281,9 @@ class RadixPrefixIndex:
             # Update shared_with for each result
             for result in results:
                 if result.match.matched_length > 0:
-                    shared = prefix_to_requests.get(result.match.matched_length, [])
+                    req_tokens = request_tokens_map.get(result.request_id, ())
+                    matched_prefix = req_tokens[: result.match.matched_length]
+                    shared = prefix_to_requests.get(matched_prefix, [])
                     result.shared_with = [
                         rid for rid in shared if rid != result.request_id
                     ]
@@ -344,25 +349,58 @@ class RadixPrefixIndex:
                 1 for requests in self._prefix_requests.values()
                 if len(requests) > 1
             )
-            requests_with_shared = sum(
-                1 for requests in self._prefix_requests.values()
-                if len(requests) > 1
-            ) * 2  # Approximate
+            requests_with_shared: Set[int] = set()
+            shared_prefix_pairs = 0
+            total_shared_tokens = 0
+
+            request_items = list(self._request_prefixes.items())
+            for i in range(len(request_items)):
+                req_i, (tokens_i, _) = request_items[i]
+                for j in range(i + 1, len(request_items)):
+                    req_j, (tokens_j, _) = request_items[j]
+                    common_len = self._common_prefix_len(tokens_i, tokens_j)
+                    if common_len > 0:
+                        shared_prefix_pairs += 1
+                        total_shared_tokens += common_len
+                        requests_with_shared.add(req_i)
+                        requests_with_shared.add(req_j)
             
             # Calculate potential memory savings
             total_tokens = sum(len(tokens) for tokens, _ in self._request_prefixes.values())
             unique_tokens = sum(len(tokens) for tokens in self._prefix_requests.keys())
             saved_tokens = total_tokens - unique_tokens
             
+            effective_shared_prefixes = max(shared_prefixes, shared_prefix_pairs)
+
             return {
                 "total_requests": total_requests,
                 "unique_prefixes": unique_prefixes,
-                "shared_prefixes": shared_prefixes,
-                "sharing_ratio": shared_prefixes / unique_prefixes if unique_prefixes > 0 else 0,
+                "shared_prefixes": effective_shared_prefixes,
+                "sharing_ratio": (
+                    effective_shared_prefixes / unique_prefixes
+                    if unique_prefixes > 0
+                    else 0
+                ),
+                "requests_with_shared": len(requests_with_shared),
                 "total_tokens": total_tokens,
                 "saved_tokens": saved_tokens,
                 "savings_ratio": saved_tokens / total_tokens if total_tokens > 0 else 0,
+                "avg_shared_prefix_len": (
+                    total_shared_tokens / shared_prefix_pairs
+                    if shared_prefix_pairs > 0
+                    else 0.0
+                ),
             }
+
+    def _common_prefix_len(
+        self, a: Sequence[int], b: Sequence[int]
+    ) -> int:
+        common = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            common += 1
+        return common
     
     def run_gc(self, force: bool = False) -> int:
         """

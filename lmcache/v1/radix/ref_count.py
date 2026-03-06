@@ -302,7 +302,9 @@ class RefCountManager:
         Returns:
             List of block IDs sorted by eviction priority (highest first)
         """
-        min_idle = min_idle_seconds or self.max_idle_seconds
+        min_idle = (
+            self.max_idle_seconds if min_idle_seconds is None else min_idle_seconds
+        )
         
         with self._lock:
             candidates = []

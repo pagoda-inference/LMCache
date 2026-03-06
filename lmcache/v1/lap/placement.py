@@ -11,10 +11,10 @@ See DEV_UNIFIED_PLAN.md Section 6.2 for Placement details.
 """
 
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
-import time
+from typing import Dict, List, Optional, Tuple
+import math
 
 # First Party
 from lmcache.logging import init_logger
@@ -139,10 +139,12 @@ class PlacementScorer:
         # Recency score: exponential decay
         time_since_access = metadata.time_since_last_access()
         decay_factor = 0.693 / self.recency_half_life  # ln(2) / half_life
-        score.recency_score = max(0.0, min(1.0, np.exp(-decay_factor * time_since_access)))
+        score.recency_score = max(
+            0.0, min(1.0, math.exp(-decay_factor * time_since_access))
+        )
         
         # Frequency score: log-scaled
-        score.frequency_score = min(1.0, np.log1p(metadata.access_count) / 5.0)
+        score.frequency_score = min(1.0, math.log1p(metadata.access_count) / 5.0)
         
         # Reuse score: combine factors
         # RPU hits get a boost
