@@ -16,6 +16,7 @@ See DEV_UNIFIED_PLAN.md Section 5.1 for Fast Path details.
 # Standard
 from dataclasses import dataclass, field
 from enum import Enum
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import inspect
 import time
@@ -725,6 +726,17 @@ class SuffixRecomputePlanner:
         if accepts_var_kwargs:
             return fn(**kwargs)
 
+        if "scheduler_output" in params:
+            scheduler_output = self._build_scheduler_output(kwargs)
+            call_kwargs: Dict[str, Any] = {"scheduler_output": scheduler_output}
+            if "request_id" in params:
+                call_kwargs["request_id"] = kwargs["request_id"]
+            if "chunk_size" in params:
+                call_kwargs["chunk_size"] = kwargs["chunk_size"]
+            if "prefix_length" in params:
+                call_kwargs["prefix_length"] = kwargs["prefix_length"]
+            return fn(**call_kwargs)
+
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in params}
         if filtered_kwargs:
             return fn(**filtered_kwargs)
@@ -739,6 +751,10 @@ class SuffixRecomputePlanner:
         return fn(*positional)
 
     def _extract_kv_blocks(self, result: Any) -> Any:
+        for field in ("kv_blocks", "memory_objs", "blocks", "kv"):
+            if hasattr(result, field):
+                return getattr(result, field)
+
         if isinstance(result, dict):
             for field in ("kv_blocks", "memory_objs", "blocks", "kv"):
                 if field in result:
@@ -809,3 +825,17 @@ class SuffixRecomputePlanner:
 
         memory_obj.tensor.copy_(source_tensor, non_blocking=False)
         return memory_obj
+
+    def _build_scheduler_output(self, kwargs: Dict[str, Any]) -> Any:
+        token_ids = list(kwargs["suffix_tokens"])
+        return SimpleNamespace(
+            request_id=kwargs["request_id"],
+            token_ids=token_ids,
+            input_ids=token_ids,
+            suffix_tokens=token_ids,
+            prefix_length=kwargs["prefix_length"],
+            start_pos=kwargs["start_pos"],
+            chunk_size=kwargs["chunk_size"],
+            total_num_scheduled_tokens=len(token_ids),
+            num_scheduled_tokens={kwargs["request_id"]: len(token_ids)},
+        )
